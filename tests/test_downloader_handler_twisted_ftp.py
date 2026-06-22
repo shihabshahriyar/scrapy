@@ -71,11 +71,6 @@ class TestFTPBase(ABC):
 
         yield dh
 
-        # if the test was skipped, there will be no client attribute
-        if hasattr(dh, "client"):
-            assert dh.client.transport
-            dh.client.transport.loseConnection()
-
     @deferred_f_from_coro_f
     async def test_ftp_download_success(
         self, server_url: str, dh: FTPDownloadHandler
@@ -147,6 +142,109 @@ class TestFTPBase(ABC):
         request = Request(url=server_url + filename, meta=meta)
         r = await dh.download_request(request)
         assert type(r) is response_class  # pylint: disable=unidiomatic-typecheck
+
+    @staticmethod
+    def _patch_lose_connection_spy(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+        # Regression spy for #7602: capture every transport.loseConnection() call
+        # made on the FTPClient the handler creates.
+        from twisted.internet.protocol import ClientCreator
+
+        calls: list[Any] = []
+        original_connectTCP = ClientCreator.connectTCP
+
+        def spy_connectTCP(self: Any, *args: Any, **kwargs: Any) -> Any:
+            d = original_connectTCP(self, *args, **kwargs)
+
+            def on_client(client: Any) -> Any:
+                original_lose = client.transport.loseConnection
+
+                def tracking_lose() -> Any:
+                    calls.append(client)
+                    return original_lose()
+
+                client.transport.loseConnection = tracking_lose
+                return client
+
+            d.addCallback(on_client)
+            return d
+
+        monkeypatch.setattr(ClientCreator, "connectTCP", spy_connectTCP)
+        return calls
+
+    @deferred_f_from_coro_f
+    async def test_ftp_client_transport_closed_after_success(
+        self,
+        server_url: str,
+        dh: FTPDownloadHandler,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Regression test for #7602: the FTPClient transport must be closed
+        # after a successful download, not leaked to the GC.
+        calls = self._patch_lose_connection_spy(monkeypatch)
+        request = Request(url=server_url + "file.txt", meta=self.req_meta)
+        r = await dh.download_request(request)
+        assert r.status == 200
+        assert calls, "FTPClient transport.loseConnection was not called after success"
+
+    @deferred_f_from_coro_f
+    async def test_ftp_client_transport_closed_after_command_failed(
+        self,
+        server_url: str,
+        dh: FTPDownloadHandler,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Regression test for #7602: the FTPClient transport must be closed
+        # even when the server returns a 550 (mapped to HTTP 404).
+        calls = self._patch_lose_connection_spy(monkeypatch)
+        request = Request(url=server_url + "nonexistent.txt", meta=self.req_meta)
+        r = await dh.download_request(request)
+        assert r.status == 404
+        assert calls, (
+            "FTPClient transport.loseConnection was not called after CommandFailed"
+        )
+
+    @deferred_f_from_coro_f
+    async def test_ftp_local_filename_closed_after_command_failed(
+        self,
+        server_url: str,
+        dh: FTPDownloadHandler,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Regression test for #7602: when ftp_local_filename is set and the
+        # server returns 550, the local file handle must be closed (previously
+        # leaked because the CommandFailed branch skipped protocol.close()).
+        from scrapy.core.downloader.handlers import ftp as ftp_module
+
+        protocols: list[ftp_module.ReceivedDataProtocol] = []
+        original_init = ftp_module.ReceivedDataProtocol.__init__
+
+        def tracking_init(
+            self: ftp_module.ReceivedDataProtocol,
+            filename: bytes | None = None,
+        ) -> None:
+            original_init(self, filename)
+            protocols.append(self)
+
+        monkeypatch.setattr(
+            ftp_module.ReceivedDataProtocol, "__init__", tracking_init
+        )
+
+        f, local_fname = mkstemp()
+        os.close(f)
+        local_path = Path(local_fname)
+        try:
+            meta = {"ftp_local_filename": to_bytes(local_fname)}
+            meta.update(self.req_meta)
+            request = Request(url=server_url + "nonexistent.txt", meta=meta)
+            r = await dh.download_request(request)
+            assert r.status == 404
+            assert protocols, "ReceivedDataProtocol was never instantiated"
+            assert protocols[0].body.closed, (
+                "Local file handle was leaked after CommandFailed"
+            )
+        finally:
+            if local_path.exists():
+                local_path.unlink()
 
 
 class TestFTP(TestFTPBase):
